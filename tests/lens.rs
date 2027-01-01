@@ -286,7 +286,8 @@ mod audit_tests {
     #[test]
     #[should_panic]
     fn contract_fires_when_a_wildcard_hides() {
-        check_least_privilege(&json!({"verbs": ["*"]}), &[]);
+        let hidden = json!({"items": [role(json!([{"verbs": ["*"]}]))]});
+        check_least_privilege(&hidden, &[]);
     }
 
     #[test]
@@ -301,5 +302,55 @@ mod audit_tests {
         let (out, code) = run(&a("manifests"), r#"{"items":[]}"#);
         assert_eq!((code, out.contains("findings=0")), (0, true));
         assert_eq!(run(&a("rbac"), "nope").1, 2);
+    }
+
+    #[test]
+    fn wildcards_that_are_not_grants_do_not_panic() {
+        let a = |s: &str| vec![s.to_string()];
+        // All API groups, or any URL, but only reading pods: the audit has no finding for it.
+        let (out, code) = run(
+            &a("rbac"),
+            r#"{"items":[{"metadata":{"name":"x"},"rules":[{"apiGroups":["*"],"verbs":["get"],"resources":["pods"]},{"nonResourceURLs":["*"],"verbs":["get"]}]}]}"#,
+        );
+        assert_eq!(out, "findings=0\ncontract: least-privilege OK\n");
+        assert_eq!(code, 0);
+        let mut d = dep("nginx:1.27", true);
+        d["spec"]["template"]["spec"]["containers"][0]["args"] = json!(["--origins", "*"]);
+        let (out, code) = run(&a("manifests"), &json!({ "items": [d] }).to_string());
+        assert_eq!(out, "findings=0\ncontract: least-privilege OK\n");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_wildcard_role_is_a_finding_in_every_input_shape() {
+        let a = |s: &str| vec![s.to_string()];
+        let r = role(json!([{"verbs": ["*"], "resources": ["pods"]}]));
+        let want = "r\twildcard verb\nfindings=1\ncontract: least-privilege OK\n";
+        // A role among rendered manifests, and a single role that is not in a list.
+        let list = json!({"items": [dep("nginx:1.27", true), r]}).to_string();
+        assert_eq!(run(&a("manifests"), &list), (want.to_string(), 1));
+        assert_eq!(run(&a("rbac"), &r.to_string()), (want.to_string(), 1));
+    }
+
+    #[test]
+    fn image_pins() {
+        let d = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let pinned =
+            |image: &str| manifest_findings(&json!({"items": [dep(image, true)]})).is_empty();
+        for image in [
+            "nginx",
+            "registry:5000/nginx",
+            "registry:5000/a/nginx:latest",
+        ] {
+            assert!(!pinned(image), "{image} is not pinned");
+        }
+        for image in [
+            "nginx:1.27".to_string(),
+            "registry:5000/nginx:1.27".to_string(),
+            format!("registry:5000/nginx@{d}"),
+            format!("nginx:latest@{d}"),
+        ] {
+            assert!(pinned(&image), "{image} is pinned");
+        }
     }
 }

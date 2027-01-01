@@ -58,21 +58,32 @@ pub fn role_findings(role: &Value) -> Vec<Finding> {
     out
 }
 
-/// Audit a `kubectl get clusterroles -o json` list.
-pub fn rbac_findings(list: &Value) -> Vec<Finding> {
-    let items = list.get("items").and_then(Value::as_array);
-    items
-        .into_iter()
-        .flatten()
-        .flat_map(role_findings)
-        .collect()
+/// The items of a kubectl List, or the document itself when it is a single object.
+fn items(doc: &Value) -> Vec<&Value> {
+    match doc.get("items").and_then(Value::as_array) {
+        Some(list) => list.iter().collect(),
+        None => vec![doc],
+    }
 }
 
-/// Audit the containers of every Deployment in a list of rendered manifests.
+/// Audit a `kubectl get clusterroles -o json` list.
+pub fn rbac_findings(list: &Value) -> Vec<Finding> {
+    items(list).into_iter().flat_map(role_findings).collect()
+}
+
+/// True when the image names a digest, or a tag other than `latest`.
+/// Only the part after the last `/` can hold a tag: `registry:5000/nginx` has a port, not a tag.
+fn is_pinned(image: &str) -> bool {
+    let name = image.rsplit('/').next().unwrap_or(image);
+    let tag = name.split_once(':').map(|(_, t)| t);
+    image.contains('@') || tag.is_some_and(|t| t != "latest")
+}
+
+/// Audit rendered manifests: the rules of every role, and the containers of every Deployment.
 pub fn manifest_findings(list: &Value) -> Vec<Finding> {
     let mut out = Vec::new();
-    let items = list.get("items").and_then(Value::as_array);
-    for item in items.into_iter().flatten() {
+    for item in items(list) {
+        out.extend(role_findings(item));
         if item.get("kind").and_then(Value::as_str) != Some("Deployment") {
             continue;
         }
@@ -80,8 +91,7 @@ pub fn manifest_findings(list: &Value) -> Vec<Finding> {
         let cs = item.pointer("/spec/template/spec/containers");
         for c in cs.and_then(Value::as_array).into_iter().flatten() {
             let image = c.get("image").and_then(Value::as_str).unwrap_or("");
-            let tag = image.rsplit_once(':').map(|(_, t)| t);
-            if tag.is_none() || tag == Some("latest") {
+            if !is_pinned(image) {
                 out.push(Finding {
                     subject: subject.clone(),
                     problem: "image not pinned".into(),
@@ -98,10 +108,23 @@ pub fn manifest_findings(list: &Value) -> Vec<Finding> {
     out
 }
 
-/// Contract `least-privilege`: a clean audit means no wildcard anywhere in the input.
+/// True when a rule grants every verb or every resource.
+fn grants_wildcard(rule: &Value) -> bool {
+    ["/verbs", "/resources"]
+        .iter()
+        .filter_map(|p| rule.pointer(p)?.as_array())
+        .any(|a| a.contains(&Value::from("*")))
+}
+
+/// Contract `least-privilege`: a clean audit means no role in the input grants a wildcard verb or resource.
+/// A `*` anywhere else (an API group, a container argument) is not such a grant.
 pub fn check_least_privilege(list: &Value, findings: &[Finding]) {
     if findings.is_empty() {
-        assert!(!list.to_string().contains("\"*\""));
+        let mut rules = items(list)
+            .into_iter()
+            .filter_map(|i| i.get("rules")?.as_array())
+            .flatten();
+        assert!(!rules.any(grants_wildcard));
     }
 }
 
